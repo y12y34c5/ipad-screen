@@ -30,6 +30,7 @@ import traceback
 from pathlib import Path
 
 MAGIC = b"SS01"
+MAGIC_H264 = b"SS02"
 FRAME_LEN = struct.Struct(">I")
 TOUCH_FMT = struct.Struct("<BffB")   # type=1 + x + y + button
 STATUS_FMT = struct.Struct("<BQB")   # type=2 + iPad 已收字节数 + 保留
@@ -99,6 +100,19 @@ class _RECT(ctypes.Structure):
     ]
 
 
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _CURSORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("flags", ctypes.c_ulong),
+        ("hCursor", ctypes.c_void_p),
+        ("ptScreenPos", _POINT),
+    ]
+
+
 class _MONITORINFO(ctypes.Structure):
     _fields_ = [
         ("cbSize", ctypes.c_ulong),
@@ -106,6 +120,46 @@ class _MONITORINFO(ctypes.Structure):
         ("rcWork", _RECT),
         ("dwFlags", ctypes.c_ulong),
     ]
+
+
+class CursorPainter:
+    """DXGI 抓屏不含系统光标，这里把光标箭头直接画进帧里。"""
+
+    CURSOR_SHOWING = 0x00000001
+    _POLY = [(0, 0), (0, 17), (4, 13), (7, 19), (10, 18), (7, 12), (11, 12)]
+
+    def __init__(self, origin):
+        self.origin = (int(origin[0]), int(origin[1]))
+        self.enabled = os.name == "nt"
+        self._user32 = ctypes.windll.user32 if self.enabled else None
+
+    def draw(self, frame):
+        if not self.enabled or frame is None:
+            return frame
+        try:
+            import numpy as np
+            import cv2
+        except ImportError:
+            return frame
+        info = _CURSORINFO()
+        info.cbSize = ctypes.sizeof(_CURSORINFO)
+        if not self._user32.GetCursorInfo(ctypes.byref(info)):
+            return frame
+        if not (info.flags & self.CURSOR_SHOWING):
+            return frame
+        x = int(info.ptScreenPos.x) - self.origin[0]
+        y = int(info.ptScreenPos.y) - self.origin[1]
+        h, w = frame.shape[:2]
+        if not (0 <= x < w and 0 <= y < h):
+            return frame
+        poly = np.array([[x + px, y + py] for px, py in self._POLY], dtype=np.int32)
+        if frame.shape[2] == 4:
+            fill, line = (255, 255, 255, 255), (0, 0, 0, 255)
+        else:
+            fill, line = (255, 255, 255), (0, 0, 0)
+        cv2.fillPoly(frame, [poly], fill)
+        cv2.polylines(frame, [poly], True, line, 1)
+        return frame
 
 
 def list_monitors() -> list:
@@ -381,11 +435,13 @@ class Disconnected(Exception):
 class StreamSession:
     def __init__(self, sock: socket.socket, slot: LatestSlot, encoder: Encoder,
                  injector: TouchInjector, fps: int, width: int, quality: int,
-                 stats_interval: float, duration: float, verbose: bool):
+                 stats_interval: float, duration: float, verbose: bool,
+                 painter: "CursorPainter | None" = None):
         self.sock = sock
         self.slot = slot
         self.encoder = encoder
         self.injector = injector
+        self.painter = painter
         self.fps = fps
         self.width = width
         self.quality = quality
@@ -510,6 +566,9 @@ class StreamSession:
                 if now - self.last_stats_at >= self.stats_interval:
                     self._print_stats(now)
                 continue
+
+            if self.painter is not None:
+                frame = self.painter.draw(frame)
 
             jpeg = self.encoder.encode(frame)
             if jpeg is None:
@@ -821,6 +880,301 @@ def run_probe(args) -> int:
     return 0 if ok else 1
 
 
+# --------------------------------------------------------------------------- #
+# H.264 硬编（ffmpeg + Intel QSV / Media Foundation），iPad 端 VideoToolbox 解码
+# --------------------------------------------------------------------------- #
+
+def find_ffmpeg(explicit=None) -> Path | None:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    candidates += [
+        TOOLS_DIR / "ffmpeg" / "bin" / "ffmpeg.exe",
+        TOOLS_DIR / "ffmpeg.exe",
+    ]
+    which = shutil.which("ffmpeg")
+    if which:
+        candidates.append(Path(which))
+    for c in candidates:
+        if c and Path(c).exists():
+            return Path(c)
+    return None
+
+
+class H264Encoder:
+    """用 ffmpeg 子进程做低延迟 H.264 编码，输出 Annex-B NAL。"""
+
+    START_CODES = (b"\x00\x00\x01", b"\x00\x00\x00\x01")
+
+    def __init__(self, ffmpeg: Path, width: int, height: int, fps: int, bitrate: str):
+        self.width = width
+        self.height = height
+        self._nal_q: list = []
+        self._lock = threading.Lock()
+        self._latest = None
+        self._latest_lock = threading.Lock()
+        self._stop = threading.Event()
+        self.codec_name = "?"
+        self._proc = None
+        self.nal_count = 0
+        self.bytes_out = 0
+        self.frames_in = 0
+        self.write_error = ""
+        self.read_error = ""
+
+        for codec in ("h264_mf", "h264_qsv", "libx264"):
+            cmd = [
+                str(ffmpeg), "-hide_banner", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "bgra",
+                "-s", "{}x{}".format(width, height),
+                "-r", str(fps), "-i", "pipe:0", "-an",
+                "-c:v", codec,
+            ]
+            if codec == "h264_qsv":
+                cmd += ["-preset", "veryfast", "-async_depth", "1", "-bf", "0",
+                        "-g", str(max(1, fps)), "-b:v", bitrate]
+            elif codec == "h264_mf":
+                cmd += ["-scenario", "display_remoting", "-rate_control", "cbr",
+                        "-b:v", bitrate]
+            else:
+                cmd += ["-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0",
+                        "-g", str(max(1, fps)), "-b:v", bitrate, "-pix_fmt", "yuv420p"]
+            cmd += ["-f", "h264", "pipe:1"]
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+                )
+            except Exception:
+                continue
+            self.last_cmd = cmd
+            time.sleep(0.6)
+            if proc.poll() is None:
+                self._proc = proc
+                self.codec_name = codec
+                break
+            else:
+                self.last_error = "exit={}".format(proc.returncode)
+        if self._proc is None:
+            raise RuntimeError("没有可用的 H.264 编码器（qsv/mf/libx264 都启动失败）")
+
+        threading.Thread(target=self._write_loop, daemon=True, name="h264-write").start()
+        threading.Thread(target=self._read_loop, daemon=True, name="h264-read").start()
+
+    # 主线程：只保留最新一帧交给编码器
+    def feed(self, frame) -> None:
+        with self._latest_lock:
+            self._latest = frame
+
+    def _write_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._latest_lock:
+                frame = self._latest
+                self._latest = None
+            if frame is None:
+                time.sleep(0.001)
+                continue
+            try:
+                self._proc.stdin.write(frame.tobytes())
+                self._proc.stdin.flush()
+                self.frames_in += 1
+            except Exception as exc:
+                self.write_error = repr(exc)
+                return
+
+    def _read_loop(self) -> None:
+        buf = b""
+        while not self._stop.is_set():
+            try:
+                chunk = self._proc.stdout.read1(65536)
+            except Exception as exc:
+                self.read_error = repr(exc)
+                return
+            if not chunk:
+                return
+            buf += chunk
+            try:
+                nals, buf = self._split_nals(buf)
+            except Exception as exc:
+                self.read_error = repr(exc)
+                return
+            for nal in nals:
+                with self._lock:
+                    self._nal_q.append(nal)
+                    if len(self._nal_q) > 12:
+                        # 队列积压说明网络跟不上，丢最旧的
+                        self._nal_q.pop(0)
+                self.bytes_out += len(nal)
+                self.nal_count += 1
+
+    def _split_nals(self, buf: bytes):
+        """切分 Annex-B，返回 (完整 NAL 列表, 剩余字节)。"""
+        idxs = []
+        i = 0
+        while True:
+            i = buf.find(b"\x00\x00\x01", i)
+            if i < 0:
+                break
+            start = i + 3
+            if i > 0 and buf[i - 1] == 0:
+                start = i + 3  # 4 字节起始码，前导 0 会被跳过
+            idxs.append((i, start))
+            i = start
+        if len(idxs) < 2:
+            return [], buf
+        nals = []
+        for k in range(len(idxs) - 1):
+            begin = idxs[k][1]
+            end = idxs[k + 1][0]
+            while end > begin and buf[end - 1] == 0:
+                end -= 1
+            if end > begin:
+                nals.append(buf[begin:end])
+        tail = buf[idxs[-1][0]:]
+        return nals, tail
+
+    def take_nal(self):
+        with self._lock:
+            if self._nal_q:
+                return self._nal_q.pop(0)
+        return None
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._proc is not None:
+            try:
+                self._proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+
+
+def run_h264_stream(args, slot, capture, rect, iproxy_proc, injector, painter) -> int:
+    ffmpeg = find_ffmpeg(args.ffmpeg)
+    if ffmpeg is None:
+        log("未找到 ffmpeg.exe。请把它放到 {}，或用 --ffmpeg 指定路径。".format(
+            TOOLS_DIR / "ffmpeg" / "bin" / "ffmpeg.exe"))
+        return 6
+
+    w = int(rect[2]) & ~1
+    h = int(rect[3]) & ~1
+    bitrate = args.bitrate
+    log("H.264 模式：{}x{} @ {}fps，{}，ffmpeg={}".format(w, h, args.fps, bitrate, ffmpeg))
+
+    sock = None
+    while True:
+        sock, iproxy_proc = wait_connection(args.port, 0, iproxy_proc)
+        encoder = None
+        try:
+            encoder = H264Encoder(ffmpeg, w, h, args.fps, bitrate)
+            log("编码器已启动：{}".format(encoder.codec_name))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+            except OSError:
+                pass
+            sock.settimeout(10.0)
+            sock.sendall(MAGIC_H264)
+            log("已发送握手魔数 SS02（H.264）")
+            sock.setblocking(False)
+
+            pending = bytearray()
+            touch_buf = bytearray()
+            ipad_bytes = 0
+            frames_sent = 0
+            bytes_win = 0
+            frames_win = 0
+            last_stats = time.perf_counter()
+            started = last_stats
+            key_sent = False
+
+            while True:
+                now = time.perf_counter()
+                if args.duration > 0 and now - started >= args.duration:
+                    log("达到 --duration 设定时长，停止推流")
+                    return 0
+
+                # 触摸/状态回包
+                try:
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            raise Disconnected("iPad 关闭了连接")
+                        touch_buf.extend(chunk)
+                except BlockingIOError:
+                    pass
+                while len(touch_buf) >= PACKET_SIZE:
+                    packet = bytes(touch_buf[:PACKET_SIZE])
+                    del touch_buf[:PACKET_SIZE]
+                    if packet[0] == 2:
+                        _, ipad_bytes, _ = STATUS_FMT.unpack(packet)
+                    else:
+                        injector.feed(packet)
+
+                # 写缓冲
+                if pending:
+                    try:
+                        sent = sock.send(pending)
+                        if sent:
+                            del pending[:sent]
+                            bytes_win += sent
+                    except BlockingIOError:
+                        pass
+                    if pending:
+                        time.sleep(0.001)
+
+                # 取帧喂编码器
+                frame = slot.take()
+                if frame is not None:
+                    if painter is not None:
+                        frame = painter.draw(frame)
+                    if frame.shape[1] != w or frame.shape[0] != h:
+                        import cv2
+                        frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
+                    encoder.feed(frame)
+
+                # 发送编码后的 NAL（每个 NAL 一包：4B 总长 + 4B NAL 长 + NAL）
+                if not pending:
+                    nal = encoder.take_nal()
+                    if nal is not None:
+                        pending += FRAME_LEN.pack(len(nal) + 4)
+                        pending += FRAME_LEN.pack(len(nal))
+                        pending += nal
+                        frames_sent += 1
+                        frames_win += 1
+
+                if now - last_stats >= args.stats_interval:
+                    elapsed = max(1e-6, now - last_stats)
+                    log("帧率 {:.1f} fps | 编码 {} | 队列 {} | 带宽 {:.1f} MB/s | iPad 已收 {} | {}x{}".format(
+                        frames_win / elapsed, encoder.codec_name, len(encoder._nal_q),
+                        bytes_win / elapsed / 1048576.0, human_bytes(ipad_bytes), w, h))
+                    last_stats = now
+                    frames_win = 0
+                    bytes_win = 0
+        except Disconnected as exc:
+            log("连接断开：{}；1 秒后自动重连".format(exc))
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            log("H.264 推流异常：{}".format(exc))
+            if args.verbose:
+                traceback.print_exc()
+        finally:
+            if encoder is not None:
+                encoder.stop()
+            injector.release()
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                sock = None
+        time.sleep(1.0)
+
+
 def run_stream(args) -> int:
     try:
         import numpy  # noqa: F401
@@ -890,6 +1244,21 @@ def run_stream(args) -> int:
 
     encoder = Encoder(args.width, args.quality)
     injector = TouchInjector(rect, not args.no_touch)
+    painter = CursorPainter(rect[:2])
+
+    if args.codec == "h264":
+        try:
+            return run_h264_stream(args, slot, capture, rect, iproxy_proc, injector, painter)
+        except KeyboardInterrupt:
+            log("收到 Ctrl+C，退出")
+            return 0
+        finally:
+            capture.stop()
+            if iproxy_proc is not None and iproxy_proc.poll() is None:
+                try:
+                    iproxy_proc.terminate()
+                except Exception:
+                    pass
 
     bench_done = False
     width = args.width
@@ -913,6 +1282,7 @@ def run_stream(args) -> int:
                 session = StreamSession(
                     sock, slot, encoder, injector, args.fps, width, args.quality,
                     args.stats_interval, args.duration, args.verbose,
+                    painter,
                 )
                 session.run()
                 if args.duration > 0:
@@ -1006,6 +1376,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--connect-timeout", type=float, default=20.0,
                    help="--probe/--bench 等待隧道的秒数")
     p.add_argument("--verbose", action="store_true", help="打印更多诊断信息")
+    p.add_argument("--codec", choices=["jpeg", "h264"], default="jpeg",
+                   help="jpeg=软件编码（兼容旧 App）；h264=硬件编码（需新 App）")
+    p.add_argument("--bitrate", default="16M", help="H.264 码率，如 16M / 8000k")
+    p.add_argument("--ffmpeg", default=None, help="ffmpeg.exe 路径")
     return p
 
 

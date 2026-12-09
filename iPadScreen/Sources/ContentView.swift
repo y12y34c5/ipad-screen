@@ -9,8 +9,16 @@ struct ContentView: View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
 
-            VideoView(store: server.frameStore) { x, y, down in
-                server.sendTouch(x: x, y: y, down: down)
+            Group {
+                if server.isH264 {
+                    H264VideoView(renderer: server.h264Renderer) { x, y, down in
+                        server.sendTouch(x: x, y: y, down: down)
+                    }
+                } else {
+                    VideoView(store: server.frameStore) { x, y, down in
+                        server.sendTouch(x: x, y: y, down: down)
+                    }
+                }
             }
             .ignoresSafeArea()
 

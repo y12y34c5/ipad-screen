@@ -15,8 +15,10 @@ final class TunnelServer: ObservableObject {
     @Published private(set) var frameCount: UInt64 = 0
     @Published private(set) var fps: Double = 0
     @Published private(set) var resolutionText = "-"
+    @Published private(set) var isH264 = false
 
     let frameStore = FrameStore()
+    let h264Renderer = H264Renderer()
 
     private let netQueue = DispatchQueue(label: "ss01.network")
     private var listener: NWListener?
@@ -170,6 +172,8 @@ final class TunnelServer: ObservableObject {
         connection?.cancel()
         connection = conn
         parser.reset()
+        h264Renderer.reset()
+        DispatchQueue.main.async { self.isH264 = false }
         rxBytes = 0
         connectionID &+= 1
         let myID = connectionID
@@ -235,8 +239,22 @@ final class TunnelServer: ObservableObject {
             if let data = data, !data.isEmpty {
                 self.rxBytes &+= UInt64(data.count)
                 let frames = self.parser.feed(data)
-                for jpeg in frames {
-                    self.decoder.submit(jpeg)
+                if self.parser.isH264 {
+                    if !self.isH264 {
+                        DispatchQueue.main.async { self.isH264 = true }
+                    }
+                    for nal in frames {
+                        self.h264Renderer.push(nal)
+                        self.decodedFrames &+= 1
+                    }
+                    let size = self.h264Renderer.videoSize
+                    if size.width > 0 {
+                        self.lastImageSize = size
+                    }
+                } else {
+                    for jpeg in frames {
+                        self.decoder.submit(jpeg)
+                    }
                 }
             }
 
@@ -349,20 +367,25 @@ final class TunnelServer: ObservableObject {
 
 // MARK: - 协议解析
 
-/// 先扫描 "SS01" 对齐；之后读 4 字节大端长度 + JPEG。
-/// 吞吐自测数据（合法长度但非 JPEG）会被解码器安全忽略。
+/// 扫描 "SS01"（JPEG）或 "SS02"（H.264）握手；之后读 4 字节大端长度 + 载荷。
+/// H.264 载荷内部是 4 字节 NAL 长度 + NAL。
 final class FrameParser {
-    static let magic: [UInt8] = Array("SS01".utf8)
+    static let magicJPEG: [UInt8] = Array("SS01".utf8)
+    static let magicH264: [UInt8] = Array("SS02".utf8)
     static let maxFrameLength: UInt32 = 20 * 1024 * 1024
 
+    private(set) var isH264 = false
     private var scanning: [UInt8] = []
     private var framing = false
     private var buffer: [UInt8] = []
+    private var magic: [UInt8] = magicJPEG
 
     func reset() {
         scanning.removeAll(keepingCapacity: true)
         buffer.removeAll(keepingCapacity: true)
         framing = false
+        isH264 = false
+        magic = Self.magicJPEG
     }
 
     func feed(_ data: Data) -> [Data] {
@@ -371,14 +394,16 @@ final class FrameParser {
 
         if !framing {
             scanning.append(contentsOf: incoming)
-            guard let offset = Self.findMagic(in: scanning) else {
+            guard let found = Self.findMagic(in: scanning) else {
                 if scanning.count > 3 {
                     scanning.removeFirst(scanning.count - 3)
                 }
                 return frames
             }
+            isH264 = found.h264
+            magic = found.h264 ? Self.magicH264 : Self.magicJPEG
             framing = true
-            let rest = scanning[(offset + Self.magic.count)...]
+            let rest = scanning[(found.offset + magic.count)...]
             buffer.append(contentsOf: rest)
             scanning.removeAll(keepingCapacity: true)
         } else {
@@ -395,9 +420,11 @@ final class FrameParser {
                 // 数据错位：丢掉旧数据，回到扫描态重新找握手
                 let remainder = buffer
                 reset()
-                if let offset = Self.findMagic(in: remainder) {
+                if let found = Self.findMagic(in: remainder) {
+                    isH264 = found.h264
+                    magic = found.h264 ? Self.magicH264 : Self.magicJPEG
                     framing = true
-                    buffer = Array(remainder[(offset + Self.magic.count)...])
+                    buffer = Array(remainder[(found.offset + magic.count)...])
                 }
                 return frames
             }
@@ -405,23 +432,38 @@ final class FrameParser {
             let total = 4 + Int(length)
             if buffer.count < total { break }
 
-            let jpeg = Data(buffer[4..<total])
+            var payload = Array(buffer[4..<total])
             buffer.removeFirst(total)
-            frames.append(jpeg)
+            if isH264 {
+                if payload.count >= 4 {
+                    let nalLength = (UInt32(payload[0]) << 24)
+                        | (UInt32(payload[1]) << 16)
+                        | (UInt32(payload[2]) << 8)
+                        | UInt32(payload[3])
+                    if Int(nalLength) <= payload.count - 4 {
+                        let nal = Array(payload[4..<(4 + Int(nalLength))])
+                        frames.append(Data(nal))
+                    }
+                }
+            } else {
+                frames.append(Data(payload))
+            }
         }
         return frames
     }
 
-    private static func findMagic(in bytes: [UInt8]) -> Int? {
-        guard bytes.count >= magic.count else { return nil }
-        let last = bytes.count - magic.count
+    private static func findMagic(in bytes: [UInt8]) -> (offset: Int, h264: Bool)? {
+        guard bytes.count >= 4 else { return nil }
+        let last = bytes.count - 4
         var index = 0
         while index <= last {
-            if bytes[index] == magic[0],
-               bytes[index + 1] == magic[1],
-               bytes[index + 2] == magic[2],
-               bytes[index + 3] == magic[3] {
-                return index
+            if bytes[index] == 0x53, bytes[index + 1] == 0x53 {  // "SS"
+                if bytes[index + 2] == 0x30, bytes[index + 3] == 0x31 {  // "01"
+                    return (index, false)
+                }
+                if bytes[index + 2] == 0x30, bytes[index + 3] == 0x32 {  // "02"
+                    return (index, true)
+                }
             }
             index += 1
         }

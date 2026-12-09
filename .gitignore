@@ -1,14 +1,6 @@
-# 用户实验报告，绝不入库
-杨永成.docx
-
-# 本地下载/解压的安装包（体积大）
-dl/
-msi/
-tools/PortableGit.7z.exe
-tools/git/
-
-# 本地缓存
-__pycache__/
+tools/ffmpeg/
+tools/ffmpeg.zip
+dist/
 *.pyc
+__pycache__/
 .venv/
-.screenshots/
