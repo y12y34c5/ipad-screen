@@ -1,4 +1,5 @@
 import UIKit
+import SwiftUI
 import AVFoundation
 
 /// 把最新帧画到 CALayer.contents，按屏幕刷新节奏刷新；等比居中留黑边。
