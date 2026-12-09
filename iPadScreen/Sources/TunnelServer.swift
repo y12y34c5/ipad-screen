@@ -109,11 +109,7 @@ final class TunnelServer: ObservableObject {
         guard let port = NWEndpoint.Port(rawValue: Self.listenPort) else { return }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        // usbmuxd 是从设备内部连 127.0.0.1，因此只绑回环即可
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host("127.0.0.1"),
-            port: port
-        )
+        // 注意：不能同时设置 requiredLocalEndpoint 和 on:，否则 iOS 17+ 会报 NWError 22
 
         do {
             let newListener = try NWListener(using: params, on: port)
