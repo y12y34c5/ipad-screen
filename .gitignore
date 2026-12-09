@@ -7,6 +7,10 @@ msi/
 tools/PortableGit.7z.exe
 tools/git/
 
+# 历史测试残留
+tmpgit/
+zz_test.txt
+
 # 本地缓存
 __pycache__/
 *.pyc
