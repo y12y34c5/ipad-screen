@@ -1,0 +1,57 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "iPadScreen/**"
+      - ".github/workflows/build-unsigned-ipa.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: iPadScreen
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        working-directory: iPadScreen
+        run: |
+          xcodebuild \
+            -project iPadScreen.xcodeproj \
+            -scheme iPadScreen \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        working-directory: iPadScreen
+        run: |
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/iPadScreen.app dist/Payload/
+          cd dist
+          zip -qry iPadScreen-unsigned.ipa Payload
+          ls -lh iPadScreen-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPadScreen-unsigned-ipa
+          path: iPadScreen/dist/iPadScreen-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
