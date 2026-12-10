@@ -124,7 +124,7 @@ final class TunnelServer: ObservableObject {
                 case .ready:
                     self.publish(status: "等待电脑连接 · 127.0.0.1:\(Self.listenPort)")
                 case .failed(let error):
-                    self.publish(status: "监听失败：\(error.localizedDescription)")
+                    self.publish(status: "监听失败：\(Self.describe(error))")
                     self.listener?.cancel()
                     self.listener = nil
                     self.scheduleRelisten()
@@ -149,9 +149,43 @@ final class TunnelServer: ObservableObject {
 
             newListener.start(queue: netQueue)
         } catch {
-            publish(status: "监听启动失败：\(error.localizedDescription)")
+            publish(status: "监听启动失败：\(Self.describe(error))")
             scheduleRelisten()
         }
+    }
+
+    /// 把英文 NWError / POSIX 错误转成中文提示，避免界面出现整句英文
+    static func describe(_ error: Error) -> String {
+        if let nw = error as? NWError {
+            switch nw {
+            case .posix(let code):
+                switch code {
+                case .EADDRINUSE:
+                    return "端口 \(listenPort) 已被占用，请彻底关闭本 App 后重新打开（必要时重启 iPad）"
+                case .EACCES:
+                    return "没有权限监听该端口"
+                case .ECONNREFUSED:
+                    return "电脑拒绝了连接，请确认电脑端已启动推流"
+                case .ECONNRESET:
+                    return "连接被重置，通常是电脑端断开或数据线松动"
+                case .ETIMEDOUT:
+                    return "连接超时，请检查数据线是否支持数据传输"
+                case .ENETUNREACH, .EHOSTUNREACH:
+                    return "网络不可达，请确认设备已通过 USB 连接电脑"
+                case .EPIPE:
+                    return "连接已断开"
+                default:
+                    return "网络错误（\(code.rawValue)）"
+                }
+            case .dns(let type):
+                return "域名解析失败（\(type))"
+            case .tls(let status):
+                return "加密连接失败（\(status)）"
+            @unknown default:
+                return "未知网络错误"
+            }
+        }
+        return "未知错误"
     }
 
     private func scheduleRelisten() {
@@ -187,7 +221,7 @@ final class TunnelServer: ObservableObject {
                 self.publishConnected(true)
                 self.publish(status: "已连接 · 正在接收画面")
             case .failed(let error):
-                self.drop(conn, reason: error.localizedDescription, id: myID)
+                self.drop(conn, reason: Self.describe(error), id: myID)
             case .cancelled:
                 self.drop(conn, reason: "连接已取消", id: myID)
             default:
@@ -259,7 +293,7 @@ final class TunnelServer: ObservableObject {
             }
 
             if let error = error {
-                self.drop(conn, reason: error.localizedDescription, id: id)
+                self.drop(conn, reason: Self.describe(error), id: id)
                 return
             }
             if isComplete {
